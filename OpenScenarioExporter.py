@@ -68,13 +68,13 @@ class OpenScenarioExporter:
         rn = ET.Element("RoadNetwork")
         xodr = getattr(self, "xodr_path", None)
         if not xodr:
-            print("[OpenScenarioExporter] WARNING: no xodr_path - "
-                  "esmini will have no road network")
-            return rn
+            raise ValueError("OpenDRIVE xodr_path is required for esmini export")
 
         # esmini resolves LogicFile relative to the .xosc location:
         # relative path when possible, absolute otherwise.
         path = str(xodr)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"OpenDRIVE road network not found: {path}")
         if self._xosc_dir and os.path.isabs(path):
             try:
                 path = os.path.relpath(path, self._xosc_dir)
@@ -91,14 +91,16 @@ class OpenScenarioExporter:
             so = ET.SubElement(ents, "ScenarioObject", name=name)
             veh = ET.SubElement(so, "Vehicle", name=name, vehicleCategory="car")
 
-            ET.SubElement(veh, "Performance",
-                          maxSpeed="50",
-                          maxAcceleration="8",
-                          maxDeceleration="10")
-
             bb = ET.SubElement(veh, "BoundingBox")
             ET.SubElement(bb, "Center", x="1.5", y="0", z="0.9")
             ET.SubElement(bb, "Dimensions", width="2.0", length="4.5", height="1.5")
+            ET.SubElement(veh, "Performance", maxSpeed="50",
+                          maxAcceleration="8", maxDeceleration="10")
+            axles = ET.SubElement(veh, "Axles")
+            ET.SubElement(axles, "FrontAxle", maxSteering="0.5",
+                          wheelDiameter="0.65", trackWidth="1.8", positionX="3.1", positionZ="0.33")
+            ET.SubElement(axles, "RearAxle", maxSteering="0",
+                          wheelDiameter="0.65", trackWidth="1.8", positionX="0", positionZ="0.33")
 
             # controller (required by esmini for driver actions)
             ctrl = ET.SubElement(so, "ObjectController")
@@ -120,41 +122,29 @@ class OpenScenarioExporter:
             tp = ET.SubElement(pa, "TeleportAction")
             pos = ET.SubElement(tp, "Position")
 
-            spawned = False
-
-            if (
-                isinstance(seed, dict)
-                and seed.get("roadId") is not None
-                and _to_int(seed.get("laneId")) is not None
-                and _to_int(seed.get("laneId")) != 0
-            ):
-                ET.SubElement(
-                    pos,
-                    "LanePosition",
-                    roadId=str(seed["roadId"]),
-                    laneId=str(_to_int(seed["laneId"])),
-                    s=str(max(2.0, _finite_float(seed.get("s"), 2.0))),
-                    offset="0",
-                )
-                spawned = True
-
-            if not spawned:
-                poly = (self.world_polyline_v1 if name == "vehicle1"
-                        else self.world_polyline_v2)
-
-                if poly and len(poly) > 1:
-                    x, y = poly[0]
-                    x2, y2 = poly[1]
+            # TRACE route s is projected onto a local region centerline, not
+            # necessarily OpenDRIVE road-reference s. Do not use it for spawning.
+            manual = (getattr(self, "manual_spawn_v1", None) if name == "vehicle1"
+                      else getattr(self, "manual_spawn_v2", None))
+            poly = manual if manual else (self.world_polyline_v1 if name == "vehicle1"
+                    else self.world_polyline_v2)
+            if not poly or len(poly) < 2:
+                raise ValueError(f"{name}: two world trajectory points are required for initial position")
+            x, y = map(float, poly[0][:2])
+            if not all(math.isfinite(v) for v in (x, y)):
+                raise ValueError(f"{name}: non-finite initial coordinates")
+            heading = None
+            for pt in poly[1:]:
+                x2, y2 = map(float, pt[:2])
+                if not all(math.isfinite(v) for v in (x2, y2)):
+                    continue
+                if math.hypot(x2 - x, y2 - y) > 1e-6:
                     heading = math.atan2(y2 - y, x2 - x)
-                    ET.SubElement(
-                        pos,
-                        "WorldPosition",
-                        x=str(x), y=str(y), z="0", h=str(heading),
-                    )
-                else:
-                    print(f"[OpenScenarioExporter] WARNING: no spawn "
-                          f"reference for {name} - teleporting to (0,0)")
-                    ET.SubElement(pos, "WorldPosition", x="0", y="0", z="0")
+                    break
+            if heading is None:
+                raise ValueError(f"{name}: cannot determine heading from stationary trajectory")
+            ET.SubElement(pos, "WorldPosition", x=str(x), y=str(y),
+                          z="0", h=str(heading), p="0", r="0")
 
             pa2 = ET.SubElement(priv, "PrivateAction")
             lo = ET.SubElement(pa2, "LongitudinalAction")
@@ -206,9 +196,9 @@ class OpenScenarioExporter:
             name=f"{actor}_lane_change_{idx}",
             priority="overwrite",
         )
-        ev.append(self._time_trigger(ch.get("time")))
 
-        act = ET.SubElement(ev, "Action")
+
+        act = ET.SubElement(ev, "Action", name=f"{actor}_action_{idx}")
         pa = ET.SubElement(act, "PrivateAction")
         lat = ET.SubElement(pa, "LateralAction")
         lc = ET.SubElement(lat, "LaneChangeAction")
@@ -223,6 +213,7 @@ class OpenScenarioExporter:
         tgt = ET.SubElement(lc, "LaneChangeTarget")
         ET.SubElement(tgt, "AbsoluteTargetLane", value=str(lane_id))
 
+        ev.append(self._time_trigger(ch.get("time")))
         return ev
 
     def _speed_event(self, speed, t, actor):
@@ -231,9 +222,9 @@ class OpenScenarioExporter:
             name=f"{actor}_speed_hold_base",
             priority="overwrite",
         )
-        ev.append(self._time_trigger(t))
 
-        act = ET.SubElement(ev, "Action")
+
+        act = ET.SubElement(ev, "Action", name=f"{actor}_action")
         pa = ET.SubElement(act, "PrivateAction")
         lo = ET.SubElement(pa, "LongitudinalAction")
         sp = ET.SubElement(lo, "SpeedAction")
@@ -249,6 +240,7 @@ class OpenScenarioExporter:
         tgt = ET.SubElement(sp, "SpeedActionTarget")
         ET.SubElement(tgt, "AbsoluteTargetSpeed", value=str(speed))
 
+        ev.append(self._time_trigger(t))
         return ev
 
     def _stop_event(self, t, actor):
@@ -257,9 +249,9 @@ class OpenScenarioExporter:
             name=f"{actor}_stop",
             priority="overwrite",
         )
-        ev.append(self._time_trigger(t))
 
-        act = ET.SubElement(ev, "Action")
+
+        act = ET.SubElement(ev, "Action", name=f"{actor}_action")
         pa = ET.SubElement(act, "PrivateAction")
         lo = ET.SubElement(pa, "LongitudinalAction")
         sp = ET.SubElement(lo, "SpeedAction")
@@ -274,6 +266,7 @@ class OpenScenarioExporter:
         tgt = ET.SubElement(sp, "SpeedActionTarget")
         ET.SubElement(tgt, "AbsoluteTargetSpeed", value="0")
 
+        ev.append(self._time_trigger(t))
         return ev
 
     def _lane_keep_event(self, actor):
@@ -283,9 +276,9 @@ class OpenScenarioExporter:
             priority="parallel",
             maximumExecutionCount="1",
         )
-        ev.append(self._time_trigger(0.2))
 
-        act = ET.SubElement(ev, "Action")
+
+        act = ET.SubElement(ev, "Action", name=f"{actor}_action")
         pa = ET.SubElement(act, "PrivateAction")
         lat = ET.SubElement(pa, "LateralAction")
         lk = ET.SubElement(lat, "LaneKeepingAction")
@@ -449,9 +442,6 @@ class OpenScenarioExporter:
 
         man = ET.SubElement(mg, "Maneuver", name=f"{actor}_maneuver")
 
-        if not getattr(self, f"{actor}_lane_changes", []):
-            man.append(self._lane_keep_event(actor))
-
         for e in self.build_events(actor):
             man.append(e)
 
@@ -505,6 +495,9 @@ class OpenScenarioExporter:
         story = ET.SubElement(sb, "Story", name="MainStory")
         act = ET.SubElement(story, "Act", name="MainAct")
 
+        act.append(self.maneuver_group("vehicle1"))
+        act.append(self.maneuver_group("vehicle2"))
+
         start = ET.SubElement(act, "StartTrigger")
         cg = ET.SubElement(start, "ConditionGroup")
         cond = ET.SubElement(cg, "Condition", conditionEdge="none", delay="0")
@@ -515,9 +508,6 @@ class OpenScenarioExporter:
             value="0.1",
             rule="greaterThan",
         )
-
-        act.append(self.maneuver_group("vehicle1"))
-        act.append(self.maneuver_group("vehicle2"))
 
         # NOTE: conditionEdge is REQUIRED on Condition (was missing here,
         # making the file non-conformant)

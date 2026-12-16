@@ -42,6 +42,17 @@ class MainApp(QMainWindow):
         self._active_scenario_mode = ctx.get("mode")
         print("CONTEXT SENT")
         self.scenario_gui.ingest_map_context(ctx)
+        # Manual waypoints are the authoritative spawn geometry, not the
+        # region-derived route s or a resampled semantic trajectory.
+        self.scenario_gui.manual_spawn_world = {}
+        if ctx.get("mode") == "manual" and self.viewer.road and self.viewer.homography:
+            for label in ("V1", "V2"):
+                points = self.viewer.view.manual_waypoints.get(label, [])
+                if len(points) >= 2:
+                    world = self.viewer.px_to_world_polyline(points)
+                    if world:
+                        self.scenario_gui.manual_spawn_world[label] = world
+
         # new map context invalidates previously generated rules
         self.scenario_gui._rules = []
         self.scenario_gui.btn_explain.setEnabled(False)

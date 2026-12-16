@@ -50,10 +50,9 @@ def load_single_model(path, device="cpu", model_cls=None):
     the defaults below are fallbacks only.
     """
     assert _TORCH_OK, "PyTorch is required"
-    try:
-        ckpt = torch.load(path, map_location=device)
-    except Exception:  # older checkpoints with non-tensor payloads
-        ckpt = torch.load(path, map_location=device, weights_only=False)
+    # Never silently deserialize arbitrary Python objects from checkpoints.
+    # Convert legacy checkpoints in a trusted environment before loading.
+    ckpt = torch.load(path, map_location=device, weights_only=True)
     num_paths = ckpt.get("num_paths")
     if num_paths is None:
         raise RuntimeError("Checkpoint missing 'num_paths'.")
@@ -99,7 +98,7 @@ if _TORCH_OK:
 
         def encode(self, x, path_id):
             B, T, _ = x.shape
-            emb = self.path_emb(path_id).unsqueeze(1).expand(1, T, -1)
+            emb = self.path_emb(path_id).unsqueeze(1).expand(B, T, -1)
             _, (h_last, _) = self.encoder(torch.cat([x, emb], dim=2))
             h = h_last[-1]
             return self.to_mu(h), self.to_logvar(h)
@@ -109,8 +108,8 @@ if _TORCH_OK:
             return mu + torch.randn_like(std) * std
 
         def decode(self, z, path_id, seq_len):
-            emb = self.path_emb(path_id).unsqueeze(1).expand(1, seq_len, -1)
-            zin = torch.cat([z.unsqueeze(1).expand(1, seq_len, -1), emb], dim=2)
+            emb = self.path_emb(path_id).unsqueeze(1).expand(z.shape[0], seq_len, -1)
+            zin = torch.cat([z.unsqueeze(1).expand(z.shape[0], seq_len, -1), emb], dim=2)
             out, _ = self.decoder(zin)
             return self.to_output(out)
 
@@ -137,8 +136,8 @@ if _TORCH_OK:
 
         def encode(self, x, path1_id, path2_id):
             B, T, _ = x.shape
-            e1 = self.path_emb(path1_id).unsqueeze(1).expand(1, T, -1)
-            e2 = self.path_emb(path2_id).unsqueeze(1).expand(1, T, -1)
+            e1 = self.path_emb(path1_id).unsqueeze(1).expand(B, T, -1)
+            e2 = self.path_emb(path2_id).unsqueeze(1).expand(B, T, -1)
             _, (h_last, _) = self.encoder(torch.cat([x, e1, e2], dim=2))
             h = h_last[-1]
             return self.to_mu(h), self.to_logvar(h)
@@ -148,9 +147,9 @@ if _TORCH_OK:
             return mu + torch.randn_like(std) * std
 
         def decode(self, z, path1_id, path2_id, seq_len):
-            e1 = self.path_emb(path1_id).unsqueeze(1).expand(1, seq_len, -1)
-            e2 = self.path_emb(path2_id).unsqueeze(1).expand(1, seq_len, -1)
-            zin = torch.cat([z.unsqueeze(1).expand(1, seq_len, -1), e1, e2], dim=2)
+            e1 = self.path_emb(path1_id).unsqueeze(1).expand(z.shape[0], seq_len, -1)
+            e2 = self.path_emb(path2_id).unsqueeze(1).expand(z.shape[0], seq_len, -1)
+            zin = torch.cat([z.unsqueeze(1).expand(z.shape[0], seq_len, -1), e1, e2], dim=2)
             out, _ = self.decoder(zin)
             return self.to_output(out)
 

@@ -1,7 +1,9 @@
+from pathlib import Path
 # ============================================================
 # scenario_engine.py
 # ============================================================
 import copy
+import ast
 import hashlib
 import json
 import math
@@ -89,7 +91,7 @@ def sanitize_ttc(ttc):
     return float(ttc)
 
 
-def load_templates(path="scenario_gorules.json") -> dict:
+def load_templates(path=str(Path(__file__).resolve().with_name("scenario_gorules.json"))) -> dict:
     # CWD first (back-compat); fall back to the copy next to this module so
     # the app works from any working directory.
     if not os.path.isabs(path) and not os.path.exists(path):
@@ -1023,7 +1025,25 @@ def _compiled_expr(expr: str):
     key = _normalize_expr(expr)
     code = _COMPILED_EXPR.get(key)
     if code is None:
-        code = compile(key, "<gorules>", "eval")
+        tree = ast.parse(key, mode="eval")
+        allowed = (ast.Expression, ast.BoolOp, ast.BinOp, ast.UnaryOp,
+                   ast.Compare, ast.Name, ast.Load, ast.Constant,
+                   ast.Attribute, ast.Call, ast.Subscript, ast.List, ast.Tuple,
+                   ast.Dict, ast.And, ast.Or, ast.Not, ast.Add, ast.Sub,
+                   ast.Mult, ast.Div, ast.Mod, ast.Pow, ast.USub, ast.UAdd,
+                   ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+                   ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.IfExp)
+        for node in ast.walk(tree):
+            if not isinstance(node, allowed):
+                raise ValueError(f"Unsupported rule syntax: {type(node).__name__}")
+            if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+                raise ValueError("Private attribute access is not allowed")
+            if isinstance(node, ast.Name) and node.id.startswith("_"):
+                raise ValueError("Private names are not allowed")
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name) or node.func.id not in {"min", "max", "abs"}:
+                    raise ValueError("Only min, max, abs calls are allowed")
+        code = compile(tree, "<gorules>", "eval")
         _COMPILED_EXPR[key] = code
     return code
 
@@ -1639,7 +1659,7 @@ def _resolve_conflicts(rules: List[RuleEntry], config: dict) -> List[RuleEntry]:
 # ============================================================
 
 def suggest_rules_combined(*, duration: float = 0.0, meta=None,
-                           templates_path="scenario_gorules.json",
+                           templates_path=str(Path(__file__).resolve().with_name("scenario_gorules.json")),
                            context: dict | None = None) -> List[RuleEntry]:
     # 1. Validation. NOTE: ctx is a shallow copy on purpose — nested dicts are
     # shared so enrichment also propagates back to the caller's context.

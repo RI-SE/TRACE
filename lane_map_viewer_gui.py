@@ -744,8 +744,8 @@ class LaneMapViewer(QWidget):
         for v in ("V1", "V2"):
             for item in self.view.wp_items[v]:
                 item.setVisible(self.is_manual_mode)
-            if self.wp_line.get(v) is not None:      # U3
-                self.wp_line[v].setVisible(self.is_manual_mode)
+            if self.view.wp_line.get(v) is not None:      # U3
+                self.view.wp_line[v].setVisible(self.is_manual_mode)
 
     def _on_clear_clicked(self):
         self._invalidate_active_scenario("clear_clicked")
@@ -2587,6 +2587,9 @@ class LaneMapViewer(QWidget):
             self, "Save Event Sequence Database", default_name, "JSON (*.json)")
         if not save_path:
             return
+        import tempfile
+        fd, temporary_path = tempfile.mkstemp(prefix=".trace-db-", suffix=".json", dir=os.path.dirname(os.path.abspath(save_path)))
+        os.close(fd)
         active_dialog = None
 
         def _abort(reason):
@@ -2599,11 +2602,11 @@ class LaneMapViewer(QWidget):
                     pass
                 active_dialog = None
             try:
-                if os.path.exists(save_path):
-                    os.remove(save_path)
+                if os.path.exists(temporary_path):
+                    os.remove(temporary_path)
             except OSError:
                 pass
-            self.log_warn(f"Database build aborted ({reason}) - partial file removed.")
+            self.log_warn(f"Database build aborted ({reason}) - temporary file removed; existing database preserved.")
 
         try:
             ids = sorted(self.openlabel_traj_map, key=str)
@@ -2676,7 +2679,7 @@ class LaneMapViewer(QWidget):
                 if tracks_written % 500 == 0:
                     out.flush()
 
-            with open(save_path, "w", encoding="utf-8") as out:
+            with open(temporary_path, "w", encoding="utf-8") as out:
                 out.write('{"version":6,"type":"event_sequence_database","tracks":[\n')
 
                 # --- vehicle tracks ---
@@ -2801,6 +2804,7 @@ class LaneMapViewer(QWidget):
                 out.write("\n]}")
             progress.close()
             active_dialog = None
+            os.replace(temporary_path, save_path)
             self.load_semantic_database(save_path)   # records _db_path + syncs the .trace
             if not self._project_path:
                 self.log_info("Tip: save the project (.trace) to remember this DB for next time.")
