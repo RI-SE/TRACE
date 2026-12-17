@@ -5,7 +5,7 @@ import math
 import traceback
 
 import numpy as np
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QTextEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -34,6 +34,7 @@ class ScenarioRuleGUI(QWidget):
         self.mask = None
         self.meta = None
         self.xodr_path = None
+        self.manual_spawn_world = {}
         self.v1_pixel_polyline = None
         self.v2_pixel_polyline = None
         self.v1_world_polyline = None
@@ -776,7 +777,63 @@ class ScenarioRuleGUI(QWidget):
             "offset": 0.0,
         }
 
+    def export_openlabel_actors(self):
+        """Export all loaded actors, or the currently selected similarity window."""
+        from openlabel_pipeline import export_actors
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or not viewer.openlabel_traj_map:
+            QMessageBox.warning(self, "OpenLABEL Export", "Load OpenLABEL trajectories first.")
+            return
+        if viewer.road is None or viewer.homography is None or not self.xodr_path:
+            QMessageBox.warning(self, "OpenLABEL Export", "Load layout, homography and OpenDRIVE first.")
+            return
+        selected = viewer.similar_list.selectedItems()
+        candidate = None
+        start = end = None
+        tracks = viewer.openlabel_traj_map
+        if selected:
+            idx = selected[0].data(Qt.ItemDataRole.UserRole)
+            results = viewer._last_similarity_results
+            if idx is not None and 0 <= idx < len(results):
+                candidate = results[idx]["track"]
+                ids = [str(a) for a in candidate.get("actor_ids", [])]
+                if ids:
+                    tracks = {oid: viewer.openlabel_traj_map[oid] for oid in ids
+                              if oid in viewer.openlabel_traj_map}
+                    start = candidate.get("start_frame", candidate.get("first_frame"))
+                    end = candidate.get("end_frame", candidate.get("last_frame"))
+        if selected:
+            if candidate is None or len(tracks) != len(candidate.get("actor_ids", [])) or start is None or end is None:
+                QMessageBox.warning(self, "Export selection", "Selected candidate is incomplete or its actors are missing. Export cancelled.")
+                return
+            reply = QMessageBox.question(self, "Confirm candidate export",
+                f"Export recorded OpenLABEL actors {', '.join(map(str, candidate['actor_ids']))}\nFrames {start}-{end}?\nThe manual drawing is only the search query.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        path, _ = QFileDialog.getSaveFileName(self, "Export OpenLABEL Actors", "openlabel_actors.xosc", "OpenSCENARIO (*.xosc)")
+        if not path:
+            return
+        try:
+            from export_diagnostics import write_export_context
+            context_path = write_export_context(
+                path, xodr_path=self.xodr_path, tracks=tracks,
+                pixel_to_world=viewer.road.pixel_to_world,
+                fps=float(viewer.wp_fps.value()), start=start, end=end,
+                candidate=candidate,
+                signature=getattr(viewer, "_last_query_signature", None),
+                engine_context=getattr(viewer, "_engine_context", None),
+                source_path=getattr(viewer, "_openlabel_path", None))
+            count = export_actors(path, self.xodr_path, tracks, viewer.road.pixel_to_world,
+                                  fps=float(viewer.wp_fps.value()), start=start, end=end)
+            QMessageBox.information(self, "OpenLABEL Export", f"Exported {count} vehicles to:\n{path}\nContext log:\n{context_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "OpenLABEL Export Failed", str(exc))
+
     def export_osc(self):
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None and (viewer.active_mode == "json" or bool(viewer.similar_list.selectedItems())):
+            return self.export_openlabel_actors()
         if not self._engine_context:
             QMessageBox.warning(self, "Context Error", "Generate rules first.")
             return
@@ -825,7 +882,9 @@ class ScenarioRuleGUI(QWidget):
             world_polyline_v1=self._resample_polyline(v1_poly, step=1.0),
             world_polyline_v2=self._resample_polyline(v2_poly, step=1.0),
             xodr_path=self.xodr_path,
-            spawn_position_type="lane",
+            spawn_position_type="world",
+            manual_spawn_v1=self.manual_spawn_world.get("V1"),
+            manual_spawn_v2=self.manual_spawn_world.get("V2"),
             route_v1=route_v1,
             route_v2=route_v2,
             v1_init_speed=self.avg_speed(v1_poly),

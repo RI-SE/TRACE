@@ -16,6 +16,7 @@ class MainApp(QMainWindow):
         self.viewer = LaneMapViewer()
         self.scenario_gui = ScenarioRuleGUI()
         self.viewer.scenario_gui = self.scenario_gui
+        self.scenario_gui.viewer = self.viewer
         self._active_scenario_mode = None  # "manual" | "json"
 
         # semantic routing (map ctx -> scenario, enriched ctx -> viewer)
