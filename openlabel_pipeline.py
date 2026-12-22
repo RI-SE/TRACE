@@ -101,6 +101,8 @@ def export_actors(path, xodr_path, tracks, pixel_to_world, fps=5.0, start=None, 
             world.append((f, float(pt[0]), float(pt[1])))
         if len(world) >= 2 and any(hypot(x-world[0][1], y-world[0][2]) > 1e-6 for _, x, y in world[1:]):
             actors[str(oid)] = world
+    from xodr_coordinates import localize_tracks
+    actors = localize_tracks(actors, xodr_path)
     if not actors:
         raise ValueError('No valid vehicle trajectories in the selected frame interval')
     base = min(rows[0][0] for rows in actors.values())
@@ -149,7 +151,8 @@ def export_actors(path, xodr_path, tracks, pixel_to_world, fps=5.0, start=None, 
             vertex = ET.SubElement(poly, 'Vertex', time=str((frame-base)/fps))
             p = ET.SubElement(vertex, 'Position')
             ET.SubElement(p, 'WorldPosition', x=str(x), y=str(y), z='0', h=str(headings[k]), p='0', r='0')
-        ET.SubElement(ET.SubElement(follow, 'TimeReference'), 'None')
+        ET.SubElement(ET.SubElement(follow, 'TimeReference'), 'Timing',
+                      domainAbsoluteRelative='relative', scale='1.0', offset='0.0')
         ET.SubElement(follow, 'TrajectoryFollowingMode', followingMode='position')
         _trigger(ev, max(0.0, (rows[0][0]-base)/fps))
     _trigger(act, 0.0)

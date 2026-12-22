@@ -676,7 +676,7 @@ class LaneMapViewer(QWidget):
         self.ctrl_generate.clicked.connect(self._on_generate_clicked)
         self.ctrl_apply.clicked.connect(self._on_apply_clicked)
         self.ctrl_clear.clicked.connect(self._on_clear_clicked)
-        self.ctrl_find_similar.clicked.connect(self.find_similar_scenarios)
+        self.ctrl_find_similar.clicked.connect(lambda: self.find_similar_scenarios(advanced=False))
         self.ctrl_advanced_similar.clicked.connect(self.open_advanced_similarity)
         self.ctrl_parameter_studio.clicked.connect(self.open_rule_parameter_studio)
         self.ctrl_build_timeline.clicked.connect(self.build_semantic_timeline_database)
@@ -2516,9 +2516,9 @@ class LaneMapViewer(QWidget):
             self._similarity_config = dialog.settings()
             self._project["similarity_search"] = self._similarity_config
             self._sync_project_file()
-            self.find_similar_scenarios()
+            self.find_similar_scenarios(advanced=True)
 
-    def find_similar_scenarios(self):
+    def find_similar_scenarios(self, advanced=False):
         """
         Without a base scenario: suggest candidate (v1, v2, [start,end]) windows
         from the precomputed index. With a base scenario: score candidate tracks
@@ -2616,7 +2616,12 @@ class LaneMapViewer(QWidget):
         ]        
         print("candidate_ids =", len(candidate_ids))
         query_events = {e["event"] for e in query_sequence}
-        cfg = {**DEFAULT_SIMILARITY, **self._similarity_config}
+        # Basic search is deterministic and independent of saved Advanced Search settings.
+        # A Qt clicked(bool) signal must not be interpreted as an advanced flag.
+        cfg = json.loads(json.dumps(DEFAULT_SIMILARITY))
+        if advanced is True:
+            cfg.update(self._similarity_config)
+            cfg["weights"] = {**DEFAULT_SIMILARITY["weights"], **self._similarity_config.get("weights", {})}
         weights = {**DEFAULT_SIMILARITY["weights"], **cfg.get("weights", {})}
         weight_sum = sum(max(0., float(v)) for v in weights.values()) or 1.
         weights = {k: max(0., float(v)) / weight_sum for k, v in weights.items()}
@@ -2664,15 +2669,10 @@ class LaneMapViewer(QWidget):
                     filtered["evidence"] += 1
                     continue
                 score = min(score, 0.59)  # do not present unverified interaction as strong match
-            exact_pair = (self.active_mode == "json" and len(selected_ids) == 2 and
-                          set(map(str, track.get("actor_ids", []))) == selected_ids and
-                          query_start is not None and query_end is not None and
-                          int(track.get("start_frame", -1)) <= query_end and
-                          int(track.get("end_frame", -1)) >= query_start)
-            if score < cfg["min_score"] and not exact_pair:
+            if score < cfg["min_score"]:
                 filtered["score"] += 1
                 continue
-            results.append({"exact_pair": exact_pair, "score": score, "components": components, "actor_mapping": actor_mapping, "evidence": evidence, "scope": track.get("scope"), "track": track})
+            results.append({"score": score, "components": components, "actor_mapping": actor_mapping, "evidence": evidence, "scope": track.get("scope"), "track": track})
 
         if not results:
             self.similarity_status.setText("No matches; inspect advanced filters")
@@ -2695,20 +2695,8 @@ class LaneMapViewer(QWidget):
             if sig not in unique or r["score"] > unique[sig]["score"]:
                 unique[sig] = r
         results = sorted(unique.values(), key=lambda x: x["score"], reverse=True)
-        if self.active_mode == "json":
-            try:
-                ids = {str(self.v1_id_box.currentText()), str(self.v2_id_box.currentText())}
-                start = int(self.global_start_box.currentText())
-                end = int(self.global_end_box.currentText())
-                for result in results:
-                    t = result["track"]
-                    exact = (set(map(str, t.get("actor_ids", []))) == ids
-                             and int(t.get("start_frame", -1)) <= end
-                             and int(t.get("end_frame", -1)) >= start)
-                    result["exact_source"] = exact
-                results.sort(key=lambda r: (not r.get("exact_source", False), -r["score"]))
-            except (TypeError, ValueError):
-                pass
+        # Rank every candidate by the same semantic score, without actor-ID
+        # priority, source-overlap insertion, or fabricated self-match scores.
         self._last_similarity_results = results[:int(cfg["max_results"])]
         self._populate_similarity_list()
         if self._last_similarity_results:
@@ -2925,7 +2913,7 @@ class LaneMapViewer(QWidget):
             fr_start = track.get("start_frame", track.get("first_frame"))
             fr_end = track.get("end_frame", track.get("last_frame"))
             item_text = (
-                f"{idx}. {'EXACT SOURCE | ' if r.get('exact_source') else ''}{r['score']:.3f} | {actors_txt} | "
+                f"{idx}. {r['score']:.3f} | {actors_txt} | "
                 f"J={it.get('shared_junction_count', 0)} "
                 f"M={len(it.get('common_merge_points', []))} "
                 f"D={len(it.get('common_diverge_points', []))} | "

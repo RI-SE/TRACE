@@ -273,7 +273,7 @@ class ScenarioRuleGUI(QWidget):
         if not source or not os.path.isfile(source):
             QMessageBox.warning(self, "Train LSTM", "Load an OpenLABEL JSON in TRACE first.")
             return
-        if self._training_process is not None and self._training_process.state() != QProcess.ProcessState.NotRunning:
+        if self._training_is_busy():
             QMessageBox.warning(self, "Train LSTM", "Training is already running.")
             return
         root = os.path.dirname(os.path.abspath(__file__))
@@ -350,6 +350,7 @@ class ScenarioRuleGUI(QWidget):
         return library
 
     def _on_training_finished(self, code, status):
+        self._training_process = None
         self.refresh_model_buttons()
         if code != 0:
             self.training_progress.setFormat("Training failed")
@@ -389,11 +390,23 @@ class ScenarioRuleGUI(QWidget):
         QMessageBox.information(self, "LSTM ready",
             f"Trained {kind} weights saved and loaded:\n{latest}\n\nPath library:\n{library}")
 
+    def _training_is_busy(self):
+        """A Python wrapper may survive deletion of its underlying Qt object."""
+        process = self._training_process
+        if process is None:
+            return False
+        try:
+            from PyQt6.QtCore import QProcess
+            return process.state() != QProcess.ProcessState.NotRunning
+        except RuntimeError:
+            self._training_process = None
+            return False
+
     def refresh_model_buttons(self):
         viewer = getattr(self, "viewer", None)
         has_source = bool(viewer and getattr(viewer, "_openlabel_path", None)
                           and os.path.isfile(viewer._openlabel_path))
-        busy = self._training_process is not None and self._training_process.state() != self._training_process.ProcessState.NotRunning
+        busy = self._training_is_busy()
         self.btn_train_single.setEnabled(has_source and not busy)
         self.btn_train_pair.setEnabled(has_source and not busy)
         for kind, button in (("single", self.btn_load_model), ("pair", self.btn_load_pair)):
