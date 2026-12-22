@@ -5,3 +5,7 @@ opencv-python>=4.8
 PyQt6>=6.5
 matplotlib>=3.7
 jsonschema>=4.17
+
+# LSTM training and inference
+torch>=2.2
+PyYAML>=6.0

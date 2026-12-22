@@ -73,6 +73,7 @@ def load_single_model(path, device="cpu", model_cls=None):
         "window_size": win,
         "stride": int(ckpt.get("stride", cfg_data.get("stride", 5))),
         "target_len": win,  # legacy alias used by scenario_rule_gui
+        "paths_library_json": ckpt.get("paths_library_json", cfg_data.get("paths_library_json")),
     }
     return model, norms
 

@@ -2,6 +2,8 @@
 import copy
 import json
 import math
+import os
+import re
 import traceback
 
 import numpy as np
@@ -9,11 +11,12 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QTextEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
-    QFileDialog, QMessageBox, QCheckBox,
+    QFileDialog, QMessageBox, QCheckBox, QProgressBar,
 )
 
 from explanation_generator import RuleExplanationGenerator
-from lstm_single_bridge import LSTMSingleBridge, load_single_model, load_paths_json
+from lstm_single_bridge import (LSTMSingleBridge, LSTMPairBridge, LSTMVAE_Pair,
+                                load_single_model, load_paths_json)
 from OpenScenarioExporter import OpenScenarioExporter
 from scenario_engine import (
     SafeJSONEncoder,
@@ -48,6 +51,9 @@ class ScenarioRuleGUI(QWidget):
         self.paths = []
         self.single_model = None
         self.bridge = None
+        self.pair_bridge = None
+        self.pair_model = None
+        self._training_process = None
         self.norms = None
         self.device = "cpu"
         self._build_ui()
@@ -86,7 +92,23 @@ class ScenarioRuleGUI(QWidget):
         self.btn_load_model = QPushButton("Load SINGLE Model (.pth)")
         self.btn_load_model.clicked.connect(self.on_load_model)
         io_row.addWidget(self.btn_load_model)
+        self.btn_load_pair = QPushButton("Load PAIR Model (.pth)")
+        self.btn_load_pair.clicked.connect(self.on_load_pair_model)
+        io_row.addWidget(self.btn_load_pair)
+        self.btn_train_single = QPushButton("Train SINGLE from OpenLABEL")
+        self.btn_train_single.clicked.connect(lambda: self.on_train_model("single"))
+        io_row.addWidget(self.btn_train_single)
+        self.btn_train_pair = QPushButton("Train PAIR from OpenLABEL")
+        self.btn_train_pair.clicked.connect(lambda: self.on_train_model("pair"))
+        io_row.addWidget(self.btn_train_pair)
         lay.addLayout(io_row)
+        self.training_progress = QProgressBar()
+        self.training_progress.setRange(0, 100)
+        self.training_progress.setValue(0)
+        self.training_progress.setFormat("Training idle")
+        lay.addWidget(self.training_progress)
+        self.training_status = QLabel("No training in progress")
+        lay.addWidget(self.training_status)
 
         self.rule_table = QTableWidget(0, 5)
         self.rule_table.setHorizontalHeaderLabels(["WHO", "WHAT", "WHEN", "WHERE", "DETAILS"])
@@ -199,6 +221,7 @@ class ScenarioRuleGUI(QWidget):
             QMessageBox.critical(self, "Engine Context Error", str(e))
             return
         self._last_context = self._engine_context
+        self._compute_lstm_signatures(self._engine_context)
         self._populate_insights_table(self._engine_context)
 
     # ---------------- Model / paths loading ----------------
@@ -219,34 +242,223 @@ class ScenarioRuleGUI(QWidget):
             QMessageBox.critical(self, "Paths", f"Failed to load: {e}")
 
     def on_load_model(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Select SINGLE model .pth", "", "PyTorch (*.pth *.pt)")
-        if not p:
+        p, _ = QFileDialog.getOpenFileName(self, "Select SINGLE model", "", "PyTorch (*.pth *.pt)")
+        if p:
+            try:
+                self._load_checkpoint("single", p)
+                self.training_status.setText(f"Loaded SINGLE model: {p}")
+            except Exception as exc:
+                QMessageBox.critical(self, "SINGLE model load failed", str(exc))
+
+    def on_load_pair_model(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Select PAIR model", "", "PyTorch (*.pth *.pt)")
+        if p:
+            try:
+                self._load_checkpoint("pair", p)
+                self.training_status.setText(f"Loaded PAIR model: {p}")
+            except Exception as exc:
+                QMessageBox.critical(self, "PAIR model load failed", str(exc))
+
+    def on_train_model(self, kind):
+        import os
+        import sys
+        from PyQt6.QtCore import QProcess
+        viewer = getattr(self, "viewer", None)
+        source = getattr(viewer, "_openlabel_path", None)
+        if not source or not os.path.isfile(source):
+            QMessageBox.warning(self, "Train LSTM", "Load an OpenLABEL JSON in TRACE first.")
+            return
+        if self._training_process is not None and self._training_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "Train LSTM", "Training is already running.")
+            return
+        root = os.path.dirname(os.path.abspath(__file__))
+        process = QProcess(self)
+        process.setWorkingDirectory(root)
+        process.setProgram(sys.executable)
+        process.setArguments(["-u", os.path.join(root, "trace_lstm_train.py"),
+                              "--kind", kind, "--openlabel", source, "--epochs", "20"])
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        import time
+        self._training_started_at = time.time()
+        self._training_log = []
+        self._training_kind = kind
+        self.training_progress.setValue(0)
+        self.training_progress.setFormat("Starting %s training" % kind)
+        self.training_status.setText("Preparing trajectories and median paths...")
+        self.btn_train_single.setEnabled(False)
+        self.btn_train_pair.setEnabled(False)
+        process.readyReadStandardOutput.connect(lambda: self._on_training_output(process))
+        process.finished.connect(lambda code, status: self._on_training_finished(code, status))
+        self._training_process = process
+        process.start()
+        if not process.waitForStarted(3000):
+            self._on_training_finished(-1, None)
+            QMessageBox.critical(self, "LSTM training", process.errorString())
+
+    def _on_training_output(self, process):
+        chunk = bytes(process.readAllStandardOutput()).decode("utf-8", "replace")
+        self._training_log.append(chunk)
+        self._training_log = self._training_log[-300:]
+        print(chunk, end="")
+        # Epoch numbers are zero-based in both supplied trainers.
+        epochs = re.findall(r"Epoch\s+(\d+)\s*\|", "".join(self._training_log)[-4000:])
+        if epochs:
+            pct = min(100, (int(epochs[-1]) + 1) * 5)
+            self.training_progress.setValue(pct)
+            self.training_progress.setFormat(f"Epoch {int(epochs[-1])+1}/20 (%p%)")
+            self.training_status.setText(chunk.strip().splitlines()[-1][:200])
+        elif chunk.strip():
+            self.training_status.setText(chunk.strip().splitlines()[-1][:200])
+
+    def _load_checkpoint(self, kind, path):
+        """Load the actual trained weights and their matching path library."""
+        model, norms = load_single_model(path, device=self.device,
+            model_cls=LSTMVAE_Pair if kind == "pair" else None)
+        library = norms.get("paths_library_json")
+        if library and not os.path.isabs(library):
+            library = os.path.join(os.path.dirname(__file__), library)
+        if not library or not os.path.isfile(library):
+            raise FileNotFoundError(f"Training path library missing: {library}. "
+                                    "Cannot safely assign path embedding IDs.")
+        paths = load_paths_json(library)
+        if not paths:
+            raise RuntimeError(f"No paths found in {library}")
+        if len(paths) != model.num_paths:
+            raise RuntimeError(f"Checkpoint expects {model.num_paths} paths, "
+                               f"but {library} contains {len(paths)}")
+        self.paths = paths
+        if kind == "single":
+            self.single_model = model
+            self.bridge = LSTMSingleBridge(model=model, device=self.device, norms=norms,
+                window_size=norms["window_size"], stride=norms["stride"])
+        else:
+            self.pair_model = model
+            self.pair_bridge = LSTMPairBridge(model=model, device=self.device, norms=norms,
+                window_size=norms["window_size"], stride=norms["stride"])
+        viewer = getattr(self, "viewer", None)
+        if viewer:
+            viewer._project[f"lstm_{kind}"] = os.path.abspath(path)
+            viewer._sync_project_file()
+        if self._engine_context:
+            self._compute_lstm_signatures(self._engine_context)
+            self._populate_insights_table(self._engine_context)
+        return library
+
+    def _on_training_finished(self, code, status):
+        self.refresh_model_buttons()
+        if code != 0:
+            self.training_progress.setFormat("Training failed")
+            tail = "".join(getattr(self, "_training_log", [])[-30:])[-2500:]
+            self.training_status.setText(f"Training failed (exit {code})")
+            QMessageBox.critical(self, "LSTM training failed", tail or f"Process exited with code {code}")
+            return
+        kind = getattr(self, "_training_kind", "single")
+        import glob
+        root = os.path.dirname(os.path.abspath(__file__))
+        checkpoints = [p for p in glob.glob(os.path.join(root, "models", f"lstmvae_{kind}_epoch*.pth"))
+                       if os.path.getmtime(p) >= getattr(self, "_training_started_at", 0) - 2]
+        if not checkpoints:
+            self.training_status.setText("Training finished but no new checkpoint was saved")
+            QMessageBox.critical(self, "Checkpoint missing", "No trained weights found under " + os.path.join(root, "models"))
+            return
+        # The final epoch, not filesystem modification order or a pre-existing checkpoint.
+        def epoch(path):
+            match = re.search(r"_epoch(\d+)\.pth$", path)
+            return int(match.group(1)) if match else -1
+        latest = max(checkpoints, key=epoch)
+        if epoch(latest) < 19:
+            self.training_status.setText(f"Training stopped early; latest checkpoint: {latest}")
+            QMessageBox.warning(self, "Incomplete training", f"Only reached epoch {epoch(latest)}. Saved: {latest}")
             return
         try:
-            if load_single_model is None:
-                QMessageBox.warning(self, "Model",
-                                    "Please include gui.model_loader.load_single_model in your project.")
-                return
-            model, norms = load_single_model(p, device=self.device)
-            self.single_model = model
-            self.norms = norms or {}
-            if LSTMSingleBridge is not None:
-                self.bridge = LSTMSingleBridge(
-                    model=self.single_model,
-                    device=self.device,
-                    norms={
-                        "lane_half_width_px": self.norms.get("lane_half_width_px", 40.0),
-                        "GLOBAL_DDOT": self.norms.get("GLOBAL_DDOT", 0.2),
-                        "GLOBAL_PSIDOT": self.norms.get("GLOBAL_PSIDOT", 0.1),
-                    },
-                    target_len=self.norms.get("target_len", 160),
-                )
-            else:
-                QMessageBox.warning(self, "Bridge",
-                                    "training.lstm_single_bridge not found. Bridge features disabled.")
-            QMessageBox.information(self, "Model", "Loaded SINGLE model.")
-        except Exception as e:
-            QMessageBox.critical(self, "Model", f"Failed: {e}")
+            library = self._load_checkpoint(kind, latest)
+        except Exception as exc:
+            self.training_progress.setFormat("Training finished; model load failed")
+            self.training_status.setText(f"Weights saved: {latest}; load failed: {exc}")
+            QMessageBox.critical(self, "LSTM model load failed",
+                f"Weights saved to:\n{latest}\n\nAutomatic loading failed:\n{exc}")
+            return
+        self.training_progress.setValue(100)
+        self.training_progress.setFormat("Training complete and model loaded")
+        self.training_status.setText(f"Loaded {kind} model: {latest}")
+        QMessageBox.information(self, "LSTM ready",
+            f"Trained {kind} weights saved and loaded:\n{latest}\n\nPath library:\n{library}")
+
+    def refresh_model_buttons(self):
+        viewer = getattr(self, "viewer", None)
+        has_source = bool(viewer and getattr(viewer, "_openlabel_path", None)
+                          and os.path.isfile(viewer._openlabel_path))
+        busy = self._training_process is not None and self._training_process.state() != self._training_process.ProcessState.NotRunning
+        self.btn_train_single.setEnabled(has_source and not busy)
+        self.btn_train_pair.setEnabled(has_source and not busy)
+        for kind, button in (("single", self.btn_load_model), ("pair", self.btn_load_pair)):
+            path = viewer._project.get(f"lstm_{kind}") if viewer else None
+            button.setEnabled(True)  # manual checkpoint browsing is always available
+            button.setToolTip(f"Saved checkpoint: {path}" if path and os.path.isfile(path) else "Select a checkpoint")
+
+    def restore_project_models(self):
+        viewer = getattr(self, "viewer", None)
+        if not viewer:
+            return
+        for kind in ("single", "pair"):
+            path = viewer._project.get(f"lstm_{kind}")
+            if path and os.path.isfile(path):
+                try:
+                    self._load_checkpoint(kind, path)
+                except Exception as exc:
+                    self.training_status.setText(f"Could not restore {kind} model: {exc}")
+        self.refresh_model_buttons()
+
+    def _compute_lstm_signatures(self, ctx):
+        """Inference with a compatible path library; no guessed path embeddings."""
+        import numpy as np
+        if not (self.bridge or self.pair_bridge) or not self.paths:
+            return
+        observations = (self.v1_pixel_polyline, self.v2_pixel_polyline)
+        selected = []
+        for obs in observations:
+            try:
+                pts = np.asarray(obs, dtype=float)
+                if pts.ndim != 2 or pts.shape[1] < 2 or len(pts) < 10:
+                    selected.append(None)
+                    continue
+                pts = pts[:, :2]
+                # Match to the training path library in the same pixel frame.
+                # Reject large mismatches rather than silently using path 0.
+                candidates = []
+                for i, item in enumerate(self.paths):
+                    poly = np.asarray(item.get("polyline", []), dtype=float)
+                    if poly.ndim != 2 or poly.shape[0] < 2 or poly.shape[1] < 2:
+                        continue
+                    distances = np.linalg.norm(pts[:, None, :] - poly[None, :, :2], axis=2)
+                    error = float(np.median(np.min(distances, axis=1)))
+                    candidates.append((error, i, poly[:, :2]))
+                if not candidates:
+                    selected.append(None)
+                    continue
+                error, path_id, centerline = min(candidates, key=lambda x: x[0])
+                if error > 40.0:
+                    selected.append(None)
+                else:
+                    selected.append((pts, centerline, path_id))
+            except (TypeError, ValueError):
+                selected.append(None)
+        signatures = {}
+        if self.bridge and self.bridge.available():
+            for actor, item in zip(("A", "B"), selected):
+                if item is not None and item[2] < self.single_model.num_paths:
+                    sig = self.bridge.signature(item[0], item[1], path_id=item[2])
+                    if sig:
+                        signatures[actor] = sig
+        if self.pair_bridge and self.pair_bridge.available() and all(x is not None for x in selected):
+            a, b = selected
+            if a[2] < self.pair_model.num_paths and b[2] < self.pair_model.num_paths:
+                sig = self.pair_bridge.signature(a[0], b[0], a[1], b[1],
+                                                 path1_id=a[2], path2_id=b[2])
+                if sig:
+                    signatures["PAIR"] = sig
+        if signatures:
+            ctx.setdefault("derived", {})["lstm_signatures"] = signatures
 
     # ---------------- Rule generation ----------------
 
@@ -308,6 +520,7 @@ class ScenarioRuleGUI(QWidget):
 
         self._engine_context = ctx
         self.engine_context_ready.emit(ctx)
+        self._compute_lstm_signatures(ctx)
         self._populate_insights_table(ctx)
         self.setWindowTitle(f"TRACE Scenario — {self._derive_scenario_label(ctx)}")
         self.btn_explain.setEnabled(bool(self._engine_context))
@@ -506,6 +719,19 @@ class ScenarioRuleGUI(QWidget):
         add("common_merge_count", len(it.get("common_merge_points", [])))
         add("common_diverge_count", len(it.get("common_diverge_points", [])))
 
+        # Geometry and lane evidence are descriptive, not calibrated event probabilities.
+        crossing = ctx.get("trajectory_interaction") or {}
+        if crossing:
+            add("observed_path_intersection", crossing.get("path_intersection_observed"))
+            add("temporal_conflict_candidate", crossing.get("temporal_conflict_candidate"))
+            add("closest_arrival_gap_s", crossing.get("closest_arrival_gap_s"))
+            add("crossing_angle_deg", crossing.get("crossing_angle_deg"))
+            add("right_of_way_status", crossing.get("right_of_way", {}).get("status"))
+        for actor, occupancy in (ctx.get("lane_occupancy") or {}).items():
+            add(f"{actor}_lane_occupancy_status", occupancy.get("status"))
+            add(f"{actor}_lane_occupancy_entropy_nats", occupancy.get("mean_entropy_nats"))
+            add(f"{actor}_lane_occupancy_samples", occupancy.get("sampled_frames"))
+
         # 2. Probabilistic / rule inputs (top-level exposure)
         prob_keys = ("shared_junction", "shared_lane_fraction", "common_merge_count",
                      "common_diverge_count", "min_ttc", "distance_min",
@@ -533,6 +759,22 @@ class ScenarioRuleGUI(QWidget):
                 type_counts[t] = type_counts.get(t, 0) + 1
         for k, v in type_counts.items():
             add(f"events_{k}", v)
+
+        # LSTM-VAE features are descriptive model statistics, not event probabilities.
+        # Only display features actually computed by a loaded model/bridge.
+        latent = (derived.get("lstm_signatures") or ctx.get("lstm_signatures") or {})
+        for actor, signature in latent.items():
+            if not isinstance(signature, dict):
+                continue
+            for key in ("n_windows", "recon_err", "z_norm", "z_mu_spread",
+                        "mean_abs_d", "std_d", "mean_abs_psi", "std_psi",
+                        "max_abs_d_norm", "aggressiveness", "mean_abs_d1",
+                        "mean_abs_d2", "mean_abs_d_rel", "std_d_rel", "mean_abs_dv"):
+                add(f"lstm_{actor}_{key}", signature.get(key))
+            if isinstance(signature.get("z_mu"), list):
+                add(f"lstm_{actor}_latent_dimensions", len(signature["z_mu"]))
+        if not latent:
+            add("lstm_status", "No computed model signatures (load model and run inference)")
 
         # 5. Rule output summary
         if hasattr(self, "_rules"):

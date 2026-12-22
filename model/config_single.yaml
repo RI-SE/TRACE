@@ -1,0 +1,22 @@
+data:
+  paths:
+    - data/An_VIDa_2025-10-16T134059CEST_D.json
+    - data/An_VIDa_2025-10-16T131742CEST_D.json
+    - data/An_VIDa_2025-10-16T140637CEST_D.json
+  window_size: 40
+  stride: 5
+  paths_library_json: data/paths_library.json
+
+model:
+  latent_dim: 16
+  hidden_dim: 256
+  # Do NOT specify input_dim manually — dataset sets it automatically.
+
+train:
+  batch: 32
+  lr: 4e-4
+  epochs: 60
+  beta: 0.05
+  weight_decay: 1e-2
+  grad_clip: 1.0
+  grad_accum_steps: 1

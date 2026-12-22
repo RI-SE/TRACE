@@ -27,6 +27,11 @@ from scenario_engine import (
     sanitize_for_json 
 )
 from road_infrastructure import RoadInfrastructure
+from advanced_similarity_dialog import AdvancedSimilarityDialog, DEFAULT as DEFAULT_SIMILARITY
+from similarity_filters import (pair_event_counts, event_set, required_event_match,
+                                matching_pair_count)
+from trajectory_interactions import analyze_pair, temporal_motifs, right_of_way_evidence
+from lane_uncertainty import lane_occupancy
 from signal_engine import (
     ContextBuilder, SignalConfig, normalize_context, validate_context,
     WorldPoint,
@@ -415,7 +420,7 @@ class LaneMapViewer(QWidget):
     # ===================== state =====================
 
     def _init_state(self):
-        self._project = {k: None for k in ("mask", "layout", "homography", "xodr", "openlabel", "db")}
+        self._project = {k: None for k in ("mask", "layout", "homography", "xodr", "openlabel", "db", "lstm_single", "lstm_pair", "similarity_search")}
         self._mask_path = self._layout_path = self._homog_path = self._xodr_path = self._openlabel_path = None
         self.homography = None
         self.road = None
@@ -437,6 +442,7 @@ class LaneMapViewer(QWidget):
         self._manual_dirty = False
         self._json_dirty = False
         self._last_similarity_results = []
+        self._similarity_config = json.loads(json.dumps(DEFAULT_SIMILARITY))
         self._similarity_items = []
         self._similarity_candidate = None
         self._vehicle_context_cache = {}
@@ -618,6 +624,8 @@ class LaneMapViewer(QWidget):
         self.ctrl_load_db = QPushButton("Load Semantic DB")
         self.ctrl_load_db.setToolTip("Load a previously built event-sequence database")
         self.ctrl_find_similar = QPushButton("Find Similar")
+        self.ctrl_advanced_similar = QPushButton("Advanced Search...")
+        self.ctrl_advanced_similar.setToolTip("Choose similarity weights, required evidence and event filters")
         self.ctrl_find_similar.setToolTip("Find similar scenarios in the loaded DB (needs a generated base scenario; otherwise lists candidate windows)")
         act_row.addWidget(self.ctrl_generate)
         act_row.addWidget(self.ctrl_apply)
@@ -626,6 +634,7 @@ class LaneMapViewer(QWidget):
         act_row.addSpacing(20)
         act_row.addWidget(self.ctrl_load_db)
         act_row.addWidget(self.ctrl_find_similar)
+        act_row.addWidget(self.ctrl_advanced_similar)
         act_row.addStretch()
         layout.addLayout(act_row)
 
@@ -650,6 +659,7 @@ class LaneMapViewer(QWidget):
         self.ctrl_apply.clicked.connect(self._on_apply_clicked)
         self.ctrl_clear.clicked.connect(self._on_clear_clicked)
         self.ctrl_find_similar.clicked.connect(self.find_similar_scenarios)
+        self.ctrl_advanced_similar.clicked.connect(self.open_advanced_similarity)
         self.ctrl_build_timeline.clicked.connect(self.build_semantic_timeline_database)
         self.ctrl_load_db.clicked.connect(self.load_semantic_database_dialog)
         self.chk_save_debug.stateChanged.connect(
@@ -1036,6 +1046,8 @@ class LaneMapViewer(QWidget):
         self._attach_homography_to_road()
         self._rebuild_context_builder()
         self._refresh_action_states()                # U12
+        if self.scenario_gui:
+            self.scenario_gui.refresh_model_buttons()
 
 
     def load_homography_from_path(self, path: str):
@@ -1087,6 +1099,9 @@ class LaneMapViewer(QWidget):
         self.num_frames = max(0, fmax - fmin + 1)
         self.fps = float(self.wp_fps.value())
         self.compute_and_emit_duration()
+        if self._openlabel_path and os.path.abspath(self._openlabel_path) != os.path.abspath(path):
+            self.semantic_db = None
+            self.similarity_status.setText("OpenLABEL changed; reload or refresh semantic DB")
         self._openlabel_path = path
         self._project["openlabel"] = path
         fr_list = [str(f) for f in range(fmin, fmax + 1)]
@@ -1121,6 +1136,7 @@ class LaneMapViewer(QWidget):
 
         self._invalidate_active_scenario("new_project")
         self._project = {k: None for k in self._project}
+        self._similarity_config = json.loads(json.dumps(DEFAULT_SIMILARITY))
         self._mask_path = self._layout_path = self._homog_path = self._xodr_path = self._openlabel_path = None
         self._db_path = None
         self._project_path = None
@@ -1175,14 +1191,15 @@ class LaneMapViewer(QWidget):
         except Exception as e:
             self.log_warn(f"Failed to read project: {e}")
             return
-        self._project = {k: proj.get(k) for k in ("mask", "layout", "homography", "xodr", "openlabel", "db")}
+        self._project = {k: proj.get(k) for k in ("mask", "layout", "homography", "xodr", "openlabel", "db", "lstm_single", "lstm_pair", "similarity_search")}
         # resolve relative paths against the project file, not the CWD
         base = os.path.dirname(os.path.abspath(path))
         for k, p in self._project.items():
-            if p and not os.path.isabs(p):
+            if isinstance(p, str) and p and not os.path.isabs(p):
                 self._project[k] = os.path.join(base, p)
         self._project_path = path
         self._db_path = self._project.get("db")
+        self._similarity_config = {**DEFAULT_SIMILARITY, **(proj.get("similarity_search") or {})}
 
         loaders = {
             "mask": self.load_mask_from_path,
@@ -1232,6 +1249,8 @@ class LaneMapViewer(QWidget):
                 f"Project loaded with missing files: {', '.join(missing)}")
         else:
             self.log_info("Project loaded.")
+        if self.scenario_gui:
+            self.scenario_gui.restore_project_models()
         self._refresh_action_states()
         self.update_status_panel()
 
@@ -1248,6 +1267,9 @@ class LaneMapViewer(QWidget):
             "xodr": self._xodr_path,
             "openlabel": self._openlabel_path,
             "db": self._db_path,
+            "lstm_single": self._project.get("lstm_single"),
+            "lstm_pair": self._project.get("lstm_pair"),
+            "similarity_search": self._similarity_config,
             "waypoints": {
                 v: [[float(x), float(y)] for x, y in self.view.manual_waypoints[v]]
                 for v in ("V1", "V2")
@@ -1269,6 +1291,9 @@ class LaneMapViewer(QWidget):
             "xodr": self._xodr_path,
             "openlabel": self._openlabel_path,
             "db": self._db_path,
+            "lstm_single": self._project.get("lstm_single"),
+            "lstm_pair": self._project.get("lstm_pair"),
+            "similarity_search": self._similarity_config,
             "waypoints": {
                 v: [[float(x), float(y)] for x, y in self.view.manual_waypoints[v]]
                 for v in ("V1", "V2")
@@ -1688,6 +1713,9 @@ class LaneMapViewer(QWidget):
         duration = max(finite(ctx.get("duration_seconds"), 1.0), 1e-6)
         ctx = build_engine_insight_context(context=ctx, duration=duration)
         rules = suggest_rules_combined(duration=duration, meta=ctx.get("meta"), context=ctx)
+        ctx.setdefault("derived", {})["indexed_rule_types"] = sorted({
+            str((getattr(rule, "parameters", {}) or {}).get("subtype"))
+            for rule in rules if (getattr(rule, "parameters", {}) or {}).get("subtype")})
 
         valid_events = []
         for idx, event in enumerate(ctx.get("event_timeline", [])):
@@ -1705,6 +1733,7 @@ class LaneMapViewer(QWidget):
 
         if not valid_events:
             ctx.update(event_timeline=[], event_transitions=[], event_stats={})
+            ctx.setdefault("derived", {})["scenario_descriptor"] = build_scenario_descriptor(ctx, rules)
             return ctx
 
         min_time = min(e[2] for e in valid_events)
@@ -1832,6 +1861,15 @@ class LaneMapViewer(QWidget):
         route_a = ctx_a.get("route_semantics") or self._build_route_semantics(ctx_a["timeline"])
         route_b = ctx_b.get("route_semantics") or self._build_route_semantics(ctx_b["timeline"])
         actor_topology, interaction_topology = self._build_topology_facts(ctx_a, ctx_b)
+        crossing = (analyze_pair(ctx_a["timeline"], ctx_b["timeline"], fps=float(self.fps or 30))
+                    if str(actor_a_id) != str(actor_b_id) else
+                    {"path_intersection_observed": False, "temporal_conflict_candidate": False,
+                     "path_conflict_verified": False, "right_of_way_verified": False,
+                     "evidence_level": "single_actor_not_a_pair"})
+        crossing["right_of_way"] = right_of_way_evidence(
+            ctx_a["timeline"], ctx_b["timeline"], getattr(self.road, "meta", {}), crossing)
+        interaction_topology["observed_path_crossing"] = crossing["path_intersection_observed"]
+        interaction_topology["temporally_close_path_crossing"] = crossing["temporal_conflict_candidate"]
         shared_frames = [
             int(frame_id)
             for frame_id, sample in pair.get("timeline", {}).items()
@@ -1868,12 +1906,64 @@ class LaneMapViewer(QWidget):
                 },
             },
             "interaction_topology": interaction_topology,
+            "trajectory_interaction": crossing,
+            "lane_occupancy": {
+                "A": self._vehicle_lane_uncertainty(actor_a_id, ctx_a["timeline"]),
+                "B": self._vehicle_lane_uncertainty(actor_b_id, ctx_b["timeline"]),
+            } if self.active_mode == "json" else {},
             "duration_seconds": float(self._get_valid_duration() or 1.0),
             "meta": getattr(self.road, "meta", {}) or {},
         }
         self._stamp_frame_times(ctx)
         return ctx
 
+
+    def _vehicle_lane_uncertainty(self, actor_id, timeline, max_samples=12):
+        """Estimate adjacent-lane occupancy from rotated OpenLABEL boxes.
+
+        Direction is not a hard exclusion. No inferred probability is calibrated.
+        """
+        if not self.openlabel_frames or not self.road or not getattr(self.road, "regions", None):
+            return {"status": "no_lane_polygons", "calibrated": False}
+        frames = sorted(int(k) for k in timeline)
+        if not frames:
+            return {"status": "no_frames", "calibrated": False}
+        stride = max(1, len(frames)//max_samples)
+        accum, entropies, n = {}, [], 0
+        for frame in frames[::stride][:max_samples]:
+            rows = self.openlabel_frames.get(frame, [])
+            shape = next((r[:5] for r in rows if str(r[5]) == str(actor_id)), None)
+            sample = timeline.get(frame, timeline.get(str(frame), {}))
+            region = sample.get("region_id") if isinstance(sample, dict) else None
+            if shape is None or region is None:
+                continue
+            region = str(region)
+            meta = (getattr(self.road, "meta", {}) or {}).get(region, {}) or {}
+            neighbors = [str(x) for x in meta.get("adjacent", [])]
+            polygons = {}
+            for rid in [region] + neighbors:
+                reg = self.road.regions.get(rid)
+                poly = getattr(reg, "polygon", None) if reg else None
+                if poly is not None and len(poly) >= 3:
+                    polygons[rid] = poly
+            if not polygons:
+                continue
+            try:
+                estimate = lane_occupancy(shape, polygons,
+                    adjacent={region: neighbors}, samples=7)
+            except (ValueError, TypeError):
+                continue
+            for rid, prob in estimate["lane_probabilities"].items():
+                accum[rid] = accum.get(rid, 0.) + prob
+            entropies.append(estimate["entropy_nats"])
+            n += 1
+        if not n:
+            return {"status": "no_matched_boxes_or_polygons", "calibrated": False}
+        return {"status": "estimated", "method": "rotated_box_grid_overlap_v1",
+                "calibrated": False, "sampled_frames": n,
+                "mean_lane_probability": {k: round(v/n, 4) for k, v in accum.items()},
+                "mean_entropy_nats": round(sum(entropies)/n, 4),
+                "direction_used_as_hard_filter": False}
 
     def _build_route_semantics(self, timeline):
         route, transitions, prev_lane = [], [], None
@@ -1900,6 +1990,33 @@ class LaneMapViewer(QWidget):
             route.append(lane)
             prev_lane = lane
         return {"route": route, "transitions": transitions}
+
+    def _route_graph_semantics(self, ctx):
+        """Map-independent, ID-independent lane graph transitions for XODR regions.
+
+        No junction type is inferred from a road ID. Unknown topology stays unknown.
+        """
+        meta = getattr(self.road, "meta", {}) or {}
+        route = []
+        for _, sample in sorted(ctx.get("timeline", {}).items()):
+            region = sample.get("region_id")
+            if region is not None and (not route or str(region) != route[-1]):
+                route.append(str(region))
+        tokens = []
+        for pos, region in enumerate(route):
+            info = meta.get(region, meta.get(int(region), {}) if region.isdigit() else {}) or {}
+            predecessors = {str(v) for v in (info.get("predecessors") or [])}
+            successors = {str(v) for v in (info.get("successors") or [])}
+            if len(predecessors) > 1:
+                tokens.append("MERGE")
+            if len(successors) > 1:
+                tokens.append("DIVERGE")
+            if info.get("junction_id") is not None or info.get("is_connecting_road"):
+                tokens.append("CONNECTOR")
+            if pos and predecessors and route[pos - 1] not in predecessors:
+                tokens.append("NON_SUCCESSOR_TRANSITION")
+        return {"graph_tokens": [v for i, v in enumerate(tokens) if i == 0 or v != tokens[i-1]],
+                "route_region_count": len(route), "has_map_evidence": bool(route and meta)}
 
     def _build_topology_facts(self, ctx_a, ctx_b):
         meta = getattr(self.road, "meta", {}) or {}
@@ -1941,6 +2058,7 @@ class LaneMapViewer(QWidget):
                 "route_length": len(route),
                 "merge_points": merge_points,
                 "diverge_points": diverge_points,
+                **self._route_graph_semantics(ctx),
             }
 
         a = actor_signature(ctx_a)
@@ -1955,6 +2073,9 @@ class LaneMapViewer(QWidget):
                 "topology_complexity": len(a["topology_sequence"]) + len(b["topology_sequence"]),
                 "common_merge_points": [l for l in a["merge_points"] if l in b_merges],
                 "common_diverge_points": [l for l in a["diverge_points"] if l in b_diverges],
+                "graph_tokens_A": a["graph_tokens"],
+                "graph_tokens_B": b["graph_tokens"],
+                "graph_semantics_version": 1,
             },
         )
 
@@ -2184,6 +2305,7 @@ class LaneMapViewer(QWidget):
         self.ctrl_duration.setEnabled(is_manual)
         self.ctrl_build_timeline.setEnabled(
             (not is_manual) and bool(self.openlabel_traj_map) and has_map)
+        self.ctrl_advanced_similar.setEnabled(self.semantic_db is not None)
         self.ctrl_find_similar.setEnabled(
             (self.semantic_db is not None or bool(self._precomp.get("pair_windows", [])))
             and (not is_manual or (not self._manual_dirty and
@@ -2343,6 +2465,24 @@ class LaneMapViewer(QWidget):
 
     # ===================== similarity search =====================
 
+    def open_advanced_similarity(self):
+        """Configure ranking and filters without assuming a specific junction type."""
+        db = self.semantic_db or {}
+        counts = pair_event_counts(db)
+        events = list(counts)
+        rule_names = {name for t in (db.get("tracks") or []) if t.get("scope") == "pair"
+                      for name in t.get("rule_types", [])}
+        events += [f"rule:{name}" for name in sorted(rule_names)]
+        events += [f"motif:{name}" for t in (db.get("tracks") or []) if t.get("scope") == "pair"
+                   for name in t.get("temporal_motifs", [])]
+        events = sorted(set(events))
+        dialog = AdvancedSimilarityDialog(self._similarity_config, events, self, db=db)
+        if dialog.exec():
+            self._similarity_config = dialog.settings()
+            self._project["similarity_search"] = self._similarity_config
+            self._sync_project_file()
+            self.find_similar_scenarios()
+
     def find_similar_scenarios(self):
         """
         Without a base scenario: suggest candidate (v1, v2, [start,end]) windows
@@ -2441,28 +2581,69 @@ class LaneMapViewer(QWidget):
         ]        
         print("candidate_ids =", len(candidate_ids))
         query_events = {e["event"] for e in query_sequence}
+        cfg = {**DEFAULT_SIMILARITY, **self._similarity_config}
+        weights = {**DEFAULT_SIMILARITY["weights"], **cfg.get("weights", {})}
+        weight_sum = sum(max(0., float(v)) for v in weights.values()) or 1.
+        weights = {k: max(0., float(v)) / weight_sum for k, v in weights.items()}
+        required = set(cfg.get("required_events") or [])
+        selected_ids = {str(self.v1_id_box.currentText()), str(self.v2_id_box.currentText())}
+        try:
+            query_start = int(self.global_start_box.currentText())
+            query_end = int(self.global_end_box.currentText())
+        except (ValueError, TypeError):
+            query_start, query_end = None, None
+        filtered = {"required_events": 0, "implicit_overlap": 0,
+                    "component_threshold": 0, "evidence": 0, "score": 0}
 
         results = []
         for idx in candidate_ids:
             track = tracks[idx]
             cand_sequence = track.get("event_sequence", [])
-            if not cand_sequence:
+            if not cand_sequence and not track.get("interaction_topology"):
                 continue
-            fp = set(track.get("event_fingerprint", []))
-            if not fp:  # pair tracks: derive from raw names (matches query side)
-                fp = {e["event"] for e in cand_sequence if isinstance(e, dict)}
-            if not (query_events & fp) and not ({x[0] for x in self._role_events(query_sequence)} & {x[0] for x in self._role_events(cand_sequence)}):
+            fp = event_set(track)
+            if not required_event_match(fp, required, cfg.get("event_match", "any")):
+                filtered["required_events"] += 1
+                continue
+            # Explicit required events take precedence over an implicit query-event
+            # overlap. Otherwise valid ALL matches can be silently discarded.
+            if not required and cfg["require_event_overlap"] and not (query_events & fp) and not ({x[0] for x in self._role_events(query_sequence)} & {x[0] for x in self._role_events(cand_sequence)}):
+                filtered["implicit_overlap"] += 1
                 continue
             components, actor_mapping = self._semantic_components(query_sequence, track)
-            score = (0.25 * components["events"] + 0.30 * components["interaction"]
-                     + 0.30 * components["topology"] + 0.15 * components["timing"])
+            if (components["interaction"] < cfg["min_interaction"] or
+                    components["topology"] < cfg["min_topology"]):
+                filtered["component_threshold"] += 1
+                continue
+            score = sum(weights[key] * components[key] for key in weights)
+            query_crossing = (getattr(self.scenario_gui, "_engine_context", None) or {}).get("trajectory_interaction", {})
+            candidate_crossing = track.get("trajectory_interaction", {})
+            if query_crossing and candidate_crossing:
+                qflag = query_crossing.get("temporal_conflict_candidate")
+                cflag = candidate_crossing.get("temporal_conflict_candidate")
+                if qflag is True and cflag is False:
+                    score *= .75  # do not reward nonconflicting trajectories as strong matches
             evidence = self._interaction_evidence(query_sequence, cand_sequence)
             if evidence["query_interaction"] and evidence["candidate_level"] == "maneuver_only":
+                if cfg["exclude_maneuver_only"]:
+                    filtered["evidence"] += 1
+                    continue
                 score = min(score, 0.59)  # do not present unverified interaction as strong match
-            if score < 0.15:
+            exact_pair = (self.active_mode == "json" and len(selected_ids) == 2 and
+                          set(map(str, track.get("actor_ids", []))) == selected_ids and
+                          query_start is not None and query_end is not None and
+                          int(track.get("start_frame", -1)) <= query_end and
+                          int(track.get("end_frame", -1)) >= query_start)
+            if score < cfg["min_score"] and not exact_pair:
+                filtered["score"] += 1
                 continue
-            results.append({"score": score, "components": components, "actor_mapping": actor_mapping, "evidence": evidence, "scope": track.get("scope"), "track": track})
+            results.append({"exact_pair": exact_pair, "score": score, "components": components, "actor_mapping": actor_mapping, "evidence": evidence, "scope": track.get("scope"), "track": track})
 
+        if not results:
+            self.similarity_status.setText("No matches; inspect advanced filters")
+            self.log_warn("Advanced search: no matching pair. " +
+                f"Pairs containing selected events: {matching_pair_count(db, required, cfg.get('event_match', 'any'))}; " +
+                ", ".join(f"{k} excluded {v}" for k, v in filtered.items()))
         unique = {}
         for r in results:
             track = r["track"]
@@ -2487,13 +2668,13 @@ class LaneMapViewer(QWidget):
                 for result in results:
                     t = result["track"]
                     exact = (set(map(str, t.get("actor_ids", []))) == ids
-                             and int(t.get("start_frame", -1)) == start
-                             and int(t.get("end_frame", -1)) == end)
+                             and int(t.get("start_frame", -1)) <= end
+                             and int(t.get("end_frame", -1)) >= start)
                     result["exact_source"] = exact
                 results.sort(key=lambda r: (not r.get("exact_source", False), -r["score"]))
             except (TypeError, ValueError):
                 pass
-        self._last_similarity_results = results[:50]
+        self._last_similarity_results = results[:int(cfg["max_results"])]
         self._populate_similarity_list()
         if self._last_similarity_results:
             self.similarity_status.setText(
@@ -2501,8 +2682,8 @@ class LaneMapViewer(QWidget):
                 f"(top score {self._last_similarity_results[0]['score']:.3f})")   # U6
             self.log_info(f"{len(self._last_similarity_results)} candidate matches found.")
         else:
-            self.similarity_status.setText("No matches (score < 0.15)")           # U6
-            self.log_info("No candidate matches found (all scores < 0.15).")
+            self.similarity_status.setText("No matches: inspect event, topology and score filters")
+            self.log_info("No candidate matches passed the configured advanced filters.")
 
 
     @staticmethod
@@ -2646,7 +2827,8 @@ class LaneMapViewer(QWidget):
         q = self._canonical_events(query_sequence)
         c = self._canonical_events(track.get("event_sequence", []))
         if not q or not c:
-            return {"events": 0., "interaction": 0., "topology": 0., "timing": 0.}, "unknown"
+            return {"events": 0., "interaction": 0.,
+                    "topology": self._topology_score(track), "timing": 0.}, "unknown"
         events = self._sequence_match_score([x[0] for x in q], [x[0] for x in c])
         interaction, mapping = self._role_match(query_sequence, track.get("event_sequence", []))
         pairs = [(x, y) for x in q for y in c if x[0] == y[0]]
@@ -2671,6 +2853,18 @@ class LaneMapViewer(QWidget):
                     bool(it.get("shared_lane_fraction", 0) > 0))
         q, c = feature(qi), feature(ci)
         structural = sum(x == y for x, y in zip(q, c)) / 4.0
+        # Compare lane-graph maneuvers independently of map-specific region IDs.
+        # A/B may be swapped between the query and candidate.
+        def graph_roles(it):
+            a, b = it.get("graph_tokens_A"), it.get("graph_tokens_B")
+            return (a, b) if isinstance(a, list) and isinstance(b, list) else None
+        qg, cg = graph_roles(qi), graph_roles(ci)
+        if qg and cg and any(qg) and any(cg):
+            direct = (self._sequence_match_score(qg[0], cg[0]) +
+                      self._sequence_match_score(qg[1], cg[1])) / 2
+            swapped = (self._sequence_match_score(qg[0], cg[1]) +
+                       self._sequence_match_score(qg[1], cg[0])) / 2
+            structural = 0.35 * structural + 0.65 * max(direct, swapped)
         qr = query.get("route_signatures") or []
         cr = candidate.get("route_signatures") or track.get("route_signatures") or []
         if not qr or not cr:
@@ -2779,6 +2973,18 @@ class LaneMapViewer(QWidget):
     def load_semantic_database(self, path):
         with open(path, "r", encoding="utf-8") as f:
             self.semantic_db = json.load(f)
+        if not isinstance(self.semantic_db, dict) or not isinstance(self.semantic_db.get("tracks"), list):
+            self.semantic_db = None
+            raise ValueError("Invalid semantic DB: expected a tracks array")
+        source = self.semantic_db.get("source") or {}
+        current = self._openlabel_path
+        if current and os.path.isfile(current) and source.get("size") is not None:
+            stat = os.stat(current)
+            if (source.get("size") != stat.st_size or
+                    source.get("mtime_ns") != stat.st_mtime_ns or
+                    os.path.normcase(os.path.abspath(current)) != os.path.normcase(source.get("path") or "")):
+                self.semantic_db = None
+                raise ValueError("Semantic DB belongs to a different or modified OpenLABEL source. Refresh the DB index.")
         tracks = self.semantic_db.get("tracks", [])
         event_index, transition_index = {}, {}
         for idx, track in enumerate(tracks):
@@ -2821,8 +3027,13 @@ class LaneMapViewer(QWidget):
         default_name = (os.path.basename(self._db_path)
                         if self._db_path and os.path.exists(self._db_path)
                         else "event_sequence_db.json")
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Event Sequence Database", default_name, "JSON (*.json)")
+        if self._project_path:
+            save_path = self._db_path or os.path.join(
+                os.path.dirname(os.path.abspath(self._project_path)),
+                os.path.splitext(os.path.basename(self._project_path))[0] + ".semantic_db.json")
+        else:
+            save_path, _ = QFileDialog.getSaveFileName(
+                self, "Save Event Sequence Database", default_name, "JSON (*.json)")
         if not save_path:
             return
         import tempfile
@@ -2918,7 +3129,14 @@ class LaneMapViewer(QWidget):
                     out.flush()
 
             with open(temporary_path, "w", encoding="utf-8") as out:
-                out.write('{"version":6,"type":"event_sequence_database","tracks":[\n')
+                source = self._openlabel_path
+                source_info = {"path": os.path.abspath(source) if source else None}
+                if source and os.path.isfile(source):
+                    source_info.update(size=os.path.getsize(source),
+                                       mtime_ns=os.stat(source).st_mtime_ns)
+                out.write('{"version":8,"type":"event_sequence_database","source":')
+                json.dump(source_info, out, ensure_ascii=False)
+                out.write(',"tracks":[\n')
 
                 # --- vehicle tracks ---
                 for oid, veh in vehicle_cache.items():
@@ -2986,9 +3204,9 @@ class LaneMapViewer(QWidget):
                             continue
                         try:
                             ctx_a, ctx_b = vehicle_ctx_cache[v1_id], vehicle_ctx_cache[v2_id]
-                            if (not vehicle_semantic_cache[v1_id]["events"]
-                                    and not vehicle_semantic_cache[v2_id]["events"]):
-                                continue
+                            # Pairwise interactions can exist even when neither
+                            # vehicle has a standalone event. Never prefilter on
+                            # single-actor event availability.
                             tl1 = {k: v for k, v in ctx_a["timeline"].items()
                                    if start_frame <= k <= end_frame}
                             tl2 = {k: v for k, v in ctx_b["timeline"].items()
@@ -3008,10 +3226,15 @@ class LaneMapViewer(QWidget):
                             ctx = self.build_semantic_context(ctx)
                             events = ctx.get("event_timeline") or []
                             event_sequence, transitions, stats = build_searchable_event_sequence(events)
+                            crossing = ctx.get("trajectory_interaction", {})
+                            rule_types = ctx.get("derived", {}).get("indexed_rule_types", [])
+                            motifs = temporal_motifs(event_sequence, rule_types, crossing)
                             interaction_topology = ctx.get("interaction_topology", {})
                             if (not event_sequence
                                     and not interaction_topology.get("common_merge_points")
-                                    and not interaction_topology.get("common_diverge_points")):
+                                    and not interaction_topology.get("common_diverge_points")
+                                    and not interaction_topology.get("shared_junction_count")
+                                    and not interaction_topology.get("shared_lane_ratio")):
                                 continue
                             actors = ctx.get("actors", {})
                             actor_a_topology = actors.get("A", {}).get("route_semantics", {}).get("transitions", [])
@@ -3033,6 +3256,20 @@ class LaneMapViewer(QWidget):
                                 "event_transitions": transitions,
                                 "event_stats": stats,
                                 "event_fingerprint": sorted({e["event"] for e in event_sequence}),
+                                "rule_types": rule_types,
+                                "temporal_motifs": motifs,
+                                "trajectory_interaction": crossing,
+                                "lane_occupancy": ctx.get("lane_occupancy", {}),
+                                "semantic_evidence": {
+                                    "observed_events": bool(event_sequence),
+                                    "topology": bool(interaction_topology.get("topology_complexity") or
+                                                     interaction_topology.get("shared_junction_count")),
+                                    "observed_path_intersection": crossing.get("path_intersection_observed", False),
+                                    "temporal_conflict_candidate": crossing.get("temporal_conflict_candidate", False),
+                                    "path_conflict_verified": False,
+                                    "right_of_way_verified": crossing.get("right_of_way", {}).get("status") == "explicit_map_priority",
+                                    "lane_occupancy_calibrated": False,
+                                },
                                 "semantic_signature": (ctx.get("derived", {})
                                                        .get("scenario_descriptor", {})
                                                        .get("search_index", {})
@@ -3055,15 +3292,25 @@ class LaneMapViewer(QWidget):
 
 
     def _pair_spatial_rejection(self, v1, v2, start_frame, end_frame):
-        """Cheap prefilter: reject pairs far apart at 3 sampled frames."""
-        min_dist = float("inf")
-        for fr in (start_frame, (start_frame + end_frame) // 2, end_frame):
-            p1 = v1["frame_map"].get(fr)
-            p2 = v2["frame_map"].get(fr)
-            if not p1 or not p2:
-                continue
-            min_dist = min(min_dist, math.hypot(p2[0] - p1[0], p2[1] - p1[1]))
-        return min_dist > 150
+        """Reject only when no co-observed frame is spatially close.
+
+        Earlier three-frame sampling could miss short interactions between samples.
+        Uses actual common frames; no interpolation or invented proximity.
+        """
+        a, b = v1["frame_map"], v2["frame_map"]
+        common = a.keys() & b.keys()
+        if not common:
+            return True
+        # Scan all shared frames: inexpensive relative to full pair semantics.
+        # 150 is in the source trajectory's pixel coordinates.
+        limit_sq = 150.0 ** 2
+        for frame in common:
+            if start_frame <= frame <= end_frame:
+                dx = a[frame][0] - b[frame][0]
+                dy = a[frame][1] - b[frame][1]
+                if dx * dx + dy * dy <= limit_sq:
+                    return False
+        return True
 
     # ===================== similarity math =====================
 
@@ -3120,7 +3367,7 @@ class LaneMapViewer(QWidget):
             return []
         # Index convention (see load_semantic_database):
         #   _event_index      -> keyed by RAW event name ("waiting")
-        #   _transition_index -> keyed by token pairs ("a:waiting>b:proximity")
+        #   _transition_index -> keyed by raw event pairs ("waiting>proximity")
         event_index = db.get("_event_index", {})
         transition_index = db.get("_transition_index", {})
         query_events = {e["event"] for e in query_sequence}
