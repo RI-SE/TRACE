@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0.0",
+  "purpose": "Semantic crosswalk, not a generated ASAM OpenSCENARIO or OpenLABEL document",
+  "standards": {"openlabel": "1.0.0", "openscenario_xml": "1.x", "opendrive": "1.x"},
+  "fallback": {"openlabel": "custom action/tag ontology extension", "openscenario": null, "trace_extension": true},
+  "concepts": {
+    "proximity": {"openlabel": "relation annotation (ontology-defined)", "openscenario": "RelativeDistanceCondition", "trace_extension": false},
+    "lane_change": {"openlabel": "action annotation (ontology-defined)", "openscenario": "LaneChangeAction", "trace_extension": false},
+    "waiting": {"openlabel": "action annotation (ontology-defined)", "openscenario": "SpeedCondition", "trace_extension": false},
+    "observed_path_crossing": {"openlabel": "relation annotation (ontology-defined)", "openscenario": null, "trace_extension": true},
+    "temporal_crossing": {"openlabel": "relation annotation (ontology-defined)", "openscenario": null, "trace_extension": true},
+    "yield": {"openlabel": "action annotation (ontology-defined)", "openscenario": null, "trace_extension": true},
+    "cut_in": {"openlabel": "action annotation (ontology-defined)", "openscenario": "composite maneuver: lane change and relative position", "trace_extension": true},
+    "near_miss_lateral": {"openlabel": "scenario tag (ontology-defined)", "openscenario": null, "trace_extension": true},
+    "near_miss_longitudinal": {"openlabel": "scenario tag (ontology-defined)", "openscenario": null, "trace_extension": true},
+    "critical_proximity": {"openlabel": "scenario tag (ontology-defined)", "openscenario": "RelativeDistanceCondition", "trace_extension": true},
+    "junction_crossing_interaction": {"openlabel": "relation annotation (ontology-defined)", "openscenario": null, "trace_extension": true}
+  }
+}

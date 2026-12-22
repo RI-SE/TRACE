@@ -31,6 +31,9 @@ from advanced_similarity_dialog import AdvancedSimilarityDialog, DEFAULT as DEFA
 from similarity_filters import (pair_event_counts, event_set, required_event_match,
                                 matching_pair_count)
 from trajectory_interactions import analyze_pair, temporal_motifs, right_of_way_evidence
+from evidence_classification import classify_track
+from rule_parameter_studio import RuleParameterStudio
+from gorules_feature_capture import capture as capture_gorules_features
 from lane_uncertainty import lane_occupancy
 from signal_engine import (
     ContextBuilder, SignalConfig, normalize_context, validate_context,
@@ -635,15 +638,30 @@ class LaneMapViewer(QWidget):
         act_row.addWidget(self.ctrl_load_db)
         act_row.addWidget(self.ctrl_find_similar)
         act_row.addWidget(self.ctrl_advanced_similar)
+        self.ctrl_parameter_studio = QPushButton("Rule Parameters...")
+        self.ctrl_parameter_studio.setToolTip("Explore parameter distributions, proxy sensitivity and expert labels")
+        act_row.addWidget(self.ctrl_parameter_studio)
         act_row.addStretch()
         layout.addLayout(act_row)
 
         layout.addWidget(QLabel("Similarity Matches"))
         self.similar_list = QListWidget()
         self.similar_list.setMinimumHeight(120)      # U16: was 220 (broke the 200 px panel)
-        self.similar_list.setToolTip("Click a match to preview its trajectories on the map (yellow = A, magenta = B)")
+        self.similar_list.setToolTip("Select a match to overlay dashed candidate paths; solid paths are the query.")
         self.similar_list.itemSelectionChanged.connect(self._on_similarity_selected)
         layout.addWidget(self.similar_list)
+        comparison_row = QHBoxLayout()
+        self.preview_legend = QLabel("Query: solid  |  Candidate: dashed yellow A / magenta B")
+        self.preview_legend.setToolTip("Line pattern identifies query versus candidate even when colors overlap.")
+        comparison_row.addWidget(self.preview_legend)
+        self.toggle_candidate = QCheckBox("Show candidate")
+        self.toggle_candidate.setChecked(True)
+        self.toggle_candidate.toggled.connect(self._set_candidate_visibility)
+        comparison_row.addWidget(self.toggle_candidate)
+        self.btn_clear_candidate = QPushButton("Clear overlay")
+        self.btn_clear_candidate.clicked.connect(self.clear_similarity_preview)
+        comparison_row.addWidget(self.btn_clear_candidate)
+        layout.addLayout(comparison_row)
 
         status_row = QHBoxLayout()
         status_row.addWidget(self.json_status)
@@ -660,6 +678,7 @@ class LaneMapViewer(QWidget):
         self.ctrl_clear.clicked.connect(self._on_clear_clicked)
         self.ctrl_find_similar.clicked.connect(self.find_similar_scenarios)
         self.ctrl_advanced_similar.clicked.connect(self.open_advanced_similarity)
+        self.ctrl_parameter_studio.clicked.connect(self.open_rule_parameter_studio)
         self.ctrl_build_timeline.clicked.connect(self.build_semantic_timeline_database)
         self.ctrl_load_db.clicked.connect(self.load_semantic_database_dialog)
         self.chk_save_debug.stateChanged.connect(
@@ -2403,6 +2422,10 @@ class LaneMapViewer(QWidget):
 
     # ===================== similarity preview =====================
 
+    def _set_candidate_visibility(self, visible):
+        for item in self._similarity_items:
+            item.setVisible(visible)
+
     def clear_similarity_preview(self):
         if self.view is None:
             return
@@ -2420,7 +2443,12 @@ class LaneMapViewer(QWidget):
         item = QGraphicsPathItem(polyline_path(points))
         pen = QPen(QColor(color))
         pen.setWidth(width)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         item.setPen(pen)
+        item.setZValue(80)
+        item.setToolTip("Candidate trajectory (dashed); query trajectories are solid")
+        item.setVisible(self.toggle_candidate.isChecked())
         self.view.scene.addItem(item)
         return [item]
 
@@ -2464,6 +2492,13 @@ class LaneMapViewer(QWidget):
             self.log_warn(f"Preview failed: {e}")
 
     # ===================== similarity search =====================
+
+    def open_rule_parameter_studio(self):
+        if not self.semantic_db:
+            return self.log_warn("Load or refresh the semantic DB first.")
+        state = self._project.get("rule_parameter_studio", {})
+        self._project["rule_parameter_studio"] = RuleParameterStudio(self.semantic_db, state, map_viewer=self).open(self)
+        self._sync_project_file()
 
     def open_advanced_similarity(self):
         """Configure ranking and filters without assuming a specific junction type."""
@@ -3122,6 +3157,7 @@ class LaneMapViewer(QWidget):
                 nonlocal first_track, tracks_written
                 if not first_track:
                     out.write(",\n")
+                track["evidence_classification"] = classify_track(track)
                 json.dump(track, out, ensure_ascii=False)
                 first_track = False
                 tracks_written += 1
@@ -3257,6 +3293,7 @@ class LaneMapViewer(QWidget):
                                 "event_stats": stats,
                                 "event_fingerprint": sorted({e["event"] for e in event_sequence}),
                                 "rule_types": rule_types,
+                                "gorules_feature_capture": capture_gorules_features(ctx),
                                 "temporal_motifs": motifs,
                                 "trajectory_interaction": crossing,
                                 "lane_occupancy": ctx.get("lane_occupancy", {}),

@@ -11,7 +11,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QTextEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
-    QFileDialog, QMessageBox, QCheckBox, QProgressBar,
+    QFileDialog, QMessageBox, QCheckBox, QProgressBar, QGroupBox,
 )
 
 from explanation_generator import RuleExplanationGenerator
@@ -101,14 +101,19 @@ class ScenarioRuleGUI(QWidget):
         self.btn_train_pair = QPushButton("Train PAIR from OpenLABEL")
         self.btn_train_pair.clicked.connect(lambda: self.on_train_model("pair"))
         io_row.addWidget(self.btn_train_pair)
-        lay.addLayout(io_row)
+        self.model_tools = QGroupBox("Advanced: LSTM models and training")
+        self.model_tools.setCheckable(True)
+        self.model_tools.setChecked(False)
+        model_layout = QVBoxLayout(self.model_tools)
+        model_layout.addLayout(io_row)
+        lay.addWidget(self.model_tools)
         self.training_progress = QProgressBar()
         self.training_progress.setRange(0, 100)
         self.training_progress.setValue(0)
         self.training_progress.setFormat("Training idle")
-        lay.addWidget(self.training_progress)
+        model_layout.addWidget(self.training_progress)
         self.training_status = QLabel("No training in progress")
-        lay.addWidget(self.training_status)
+        model_layout.addWidget(self.training_status)
 
         self.rule_table = QTableWidget(0, 5)
         self.rule_table.setHorizontalHeaderLabels(["WHO", "WHAT", "WHEN", "WHERE", "DETAILS"])

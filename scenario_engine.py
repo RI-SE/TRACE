@@ -1767,6 +1767,8 @@ def suggest_rules_combined(*, duration: float = 0.0, meta=None,
         context["_canonical_event_timeline"] = copy.deepcopy(ctx.get("_canonical_event_timeline", []))
         context["semantic_event_timeline"] = copy.deepcopy(ctx.get("semantic_event_timeline", []))
         context["interaction_features"] = copy.deepcopy(derived.get("interaction_features", {}))
+        context.setdefault("derived", {})["rule_inputs"] = copy.deepcopy(derived.get("rule_inputs", {}))
+        context["behavior"] = copy.deepcopy(ctx.get("behavior", {}))
         context["behavior"] = copy.deepcopy(ctx.get("behavior", {}))
         context.setdefault("derived", {})["signals"] = copy.deepcopy(derived.get("signals", {}))
     except Exception as e:
